@@ -35,6 +35,8 @@ const OFF_GDSCRIPT_STATIC_INDICES: u64 = 0x1C8;
 const OFF_GDSCRIPT_STATIC_VARS: u64 = 0x1F8;
 const OFF_GDSCRIPT_MEMBER_FUNCTIONS: u64 = 0x228;
 const OFF_GDSCRIPT_INSTANCES: u64 = 0x320;
+const OFF_GDSCRIPT_FINGERPRINT_START: u64 = OFF_GDSCRIPT_PATH_CACHE;
+const GDSCRIPT_FINGERPRINT_LEN: usize = 0x158;
 
 /// Godot `GDScriptFunction` offsets (Godot 4.7.1 x64 MinGW, verified via disassembly).
 pub const OFF_GDFN_ARG_COUNT: u64 = 0xF4;
@@ -202,6 +204,56 @@ pub fn read_variant_string(proc: &ProcessHandle, var: &RawVariant) -> Result<Opt
     }
 }
 
+/// Structural snapshot of a `GDScript` header (`0xF8..0x250`) to detect mid-boot reloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScriptFingerprint {
+    pub path_ptr: u64,
+    pub base_ptr: u64,
+    pub member_head: u64,
+    pub member_count: u32,
+    pub static_head: u64,
+    pub static_count: u32,
+    pub fn_head: u64,
+    pub fn_count: u32,
+}
+
+impl ScriptFingerprint {
+    /// Decodes a `ScriptFingerprint` from the 344-byte (`0x158`) slice at `script_ptr + 0xF8`.
+    pub fn from_header_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < GDSCRIPT_FINGERPRINT_LEN {
+            return None;
+        }
+        let read_u64 = |off: usize| -> u64 {
+            u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+        };
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        };
+        Some(Self {
+            path_ptr: read_u64((OFF_GDSCRIPT_PATH_CACHE - OFF_GDSCRIPT_FINGERPRINT_START) as usize),
+            base_ptr: read_u64((OFF_GDSCRIPT_BASE - OFF_GDSCRIPT_FINGERPRINT_START) as usize),
+            member_head: read_u64(
+                (OFF_GDSCRIPT_MEMBER_INDICES + 0x10 - OFF_GDSCRIPT_FINGERPRINT_START) as usize,
+            ),
+            member_count: read_u32(
+                (OFF_GDSCRIPT_MEMBER_INDICES + 0x24 - OFF_GDSCRIPT_FINGERPRINT_START) as usize,
+            ),
+            static_head: read_u64(
+                (OFF_GDSCRIPT_STATIC_INDICES + 0x10 - OFF_GDSCRIPT_FINGERPRINT_START) as usize,
+            ),
+            static_count: read_u32(
+                (OFF_GDSCRIPT_STATIC_INDICES + 0x24 - OFF_GDSCRIPT_FINGERPRINT_START) as usize,
+            ),
+            fn_head: read_u64(
+                (OFF_GDSCRIPT_MEMBER_FUNCTIONS + 0x10 - OFF_GDSCRIPT_FINGERPRINT_START) as usize,
+            ),
+            fn_count: read_u32(
+                (OFF_GDSCRIPT_MEMBER_FUNCTIONS + 0x24 - OFF_GDSCRIPT_FINGERPRINT_START) as usize,
+            ),
+        })
+    }
+}
+
 /// Cached reflection metadata for a single `GDScript*`.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -209,6 +261,7 @@ pub struct ScriptMeta {
     pub script_ptr: u64,
     pub path: String,
     pub path_ptr: u64,
+    pub fingerprint: ScriptFingerprint,
     pub members: HashMap<String, usize>,
     pub static_vars: HashMap<String, usize>,
     pub functions: HashMap<String, u64>,
@@ -428,6 +481,7 @@ impl GodotRuntime {
         let mut curr_node = proc.read_val::<u64>(lang + OFF_LANG_SCRIPT_LIST)?;
         let mut visited = HashSet::new();
         let mut live_ptrs = HashSet::new();
+        let mut reparsed = HashSet::new();
 
         for _ in 0..MAX_LIST_NODES {
             if !is_valid_user_ptr(curr_node) || !visited.insert(curr_node) {
@@ -442,18 +496,15 @@ impl GodotRuntime {
             }
             live_ptrs.insert(script_ptr);
 
+            let cur_fp = Self::read_script_fingerprint(proc, script_ptr);
             let needs_parse = match self.scripts_by_ptr.get(&script_ptr) {
-                Some(meta) => {
-                    let cur_path_ptr = proc
-                        .read_val::<u64>(script_ptr + OFF_GDSCRIPT_PATH_CACHE)
-                        .unwrap_or(0);
-                    cur_path_ptr != meta.path_ptr
-                }
+                Some(meta) => cur_fp.map(|fp| fp != meta.fingerprint).unwrap_or(true),
                 None => true,
             };
 
             if needs_parse {
                 if let Ok(meta) = self.parse_script_meta(proc, script_ptr) {
+                    reparsed.insert(script_ptr);
                     if !meta.path.is_empty() {
                         self.ptrs_by_path
                             .entry(meta.path.clone())
@@ -473,6 +524,37 @@ impl GodotRuntime {
         }
 
         self.scripts_by_ptr.retain(|k, _| live_ptrs.contains(k));
+
+        // Propagate base script reloads so derived scripts inherit newly populated members.
+        let mut all_reparsed = reparsed.clone();
+        let mut pending_bases = reparsed;
+        for _ in 0..8 {
+            if pending_bases.is_empty() {
+                break;
+            }
+            let derived: Vec<u64> = self
+                .scripts_by_ptr
+                .iter()
+                .filter(|(ptr, meta)| {
+                    !all_reparsed.contains(*ptr)
+                        && pending_bases.contains(&meta.fingerprint.base_ptr)
+                })
+                .map(|(&ptr, _)| ptr)
+                .collect();
+            if derived.is_empty() {
+                break;
+            }
+            let mut next_bases = HashSet::new();
+            for dptr in derived {
+                if let Ok(meta) = self.parse_script_meta(proc, dptr) {
+                    self.scripts_by_ptr.insert(dptr, meta);
+                    all_reparsed.insert(dptr);
+                    next_bases.insert(dptr);
+                }
+            }
+            pending_bases = next_bases;
+        }
+
         self.last_refresh = Some(Instant::now());
         Ok(())
     }
@@ -553,10 +635,15 @@ impl GodotRuntime {
         }
         let inst_ptr = proc.read_val::<u64>(obj_ptr + OFF_OBJECT_SCRIPT_INSTANCE).ok()?;
         let view = self.read_instance_view(proc, anchors, inst_ptr, None)?;
-        if !self.scripts_by_ptr.contains_key(&view.script_ptr) {
+        let cur_fp = Self::read_script_fingerprint(proc, view.script_ptr);
+        let needs_parse = match self.scripts_by_ptr.get(&view.script_ptr) {
+            Some(meta) => cur_fp.map(|fp| fp != meta.fingerprint).unwrap_or(true),
+            None => true,
+        };
+        if needs_parse {
             if let Ok(meta) = self.parse_script_meta(proc, view.script_ptr) {
                 self.scripts_by_ptr.insert(view.script_ptr, meta);
-            } else {
+            } else if !self.scripts_by_ptr.contains_key(&view.script_ptr) {
                 return None;
             }
         }
@@ -718,13 +805,26 @@ impl GodotRuntime {
         })
     }
 
+    fn read_script_fingerprint(
+        proc: &ProcessHandle,
+        script_ptr: u64,
+    ) -> Result<ScriptFingerprint, String> {
+        let header = proc.read_bytes(
+            script_ptr + OFF_GDSCRIPT_FINGERPRINT_START,
+            GDSCRIPT_FINGERPRINT_LEN,
+        )?;
+        ScriptFingerprint::from_header_bytes(&header)
+            .ok_or_else(|| "Short GDScript header read".to_string())
+    }
+
     fn parse_script_meta(&self, proc: &ProcessHandle, script_ptr: u64) -> Result<ScriptMeta, String> {
-        let path_ptr = proc.read_val::<u64>(script_ptr + OFF_GDSCRIPT_PATH_CACHE)?;
+        let fingerprint = Self::read_script_fingerprint(proc, script_ptr)?;
+        let path_ptr = fingerprint.path_ptr;
         let path = read_godot_string(proc, path_ptr)?;
 
         let mut members = Self::read_member_hashmap(proc, script_ptr + OFF_GDSCRIPT_MEMBER_INDICES)?;
         // Walk base script chain in case derived script omits inherited entries.
-        let mut base_ptr = proc.read_val::<u64>(script_ptr + OFF_GDSCRIPT_BASE).unwrap_or(0);
+        let mut base_ptr = fingerprint.base_ptr;
         let mut seen = HashSet::new();
         seen.insert(script_ptr);
         for _ in 0..8 {
@@ -751,6 +851,7 @@ impl GodotRuntime {
             script_ptr,
             path,
             path_ptr,
+            fingerprint,
             members,
             static_vars,
             functions,
@@ -1076,5 +1177,41 @@ mod tests {
         buf[8..16].copy_from_slice(&1_u64.to_le_bytes());
         let rb = RawVariant::from_bytes(&buf);
         assert_eq!(rb.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn script_fingerprint_decodes_offsets_and_detects_mid_boot_reload() {
+        let mut hdr = vec![0u8; GDSCRIPT_FINGERPRINT_LEN];
+        hdr[0x00..0x08].copy_from_slice(&0x1111_2222_3333_4444_u64.to_le_bytes());
+        let fp_boot = ScriptFingerprint::from_header_bytes(&hdr).expect("boot fingerprint");
+        assert_eq!(fp_boot.path_ptr, 0x1111_2222_3333_4444);
+        assert_eq!(fp_boot.base_ptr, 0);
+        assert_eq!(fp_boot.member_head, 0);
+        assert_eq!(fp_boot.member_count, 0);
+        assert_eq!(fp_boot.static_head, 0);
+        assert_eq!(fp_boot.static_count, 0);
+        assert_eq!(fp_boot.fn_head, 0);
+        assert_eq!(fp_boot.fn_count, 0);
+
+        // Simulate GDScript::reload() populating base, member, static, and function tables.
+        hdr[0x70..0x78].copy_from_slice(&0xAAAA_0000_0000_0001_u64.to_le_bytes());
+        hdr[0x90..0x98].copy_from_slice(&0xBBBB_0000_0000_0002_u64.to_le_bytes());
+        hdr[0xA4..0xA8].copy_from_slice(&49_u32.to_le_bytes());
+        hdr[0xE0..0xE8].copy_from_slice(&0xCCCC_0000_0000_0003_u64.to_le_bytes());
+        hdr[0xF4..0xF8].copy_from_slice(&23_u32.to_le_bytes());
+        hdr[0x140..0x148].copy_from_slice(&0xDDDD_0000_0000_0004_u64.to_le_bytes());
+        hdr[0x154..0x158].copy_from_slice(&17_u32.to_le_bytes());
+
+        let fp_loaded = ScriptFingerprint::from_header_bytes(&hdr).expect("loaded fingerprint");
+        assert_eq!(fp_loaded.path_ptr, 0x1111_2222_3333_4444);
+        assert_eq!(fp_loaded.base_ptr, 0xAAAA_0000_0000_0001);
+        assert_eq!(fp_loaded.member_head, 0xBBBB_0000_0000_0002);
+        assert_eq!(fp_loaded.member_count, 49);
+        assert_eq!(fp_loaded.static_head, 0xCCCC_0000_0000_0003);
+        assert_eq!(fp_loaded.static_count, 23);
+        assert_eq!(fp_loaded.fn_head, 0xDDDD_0000_0000_0004);
+        assert_eq!(fp_loaded.fn_count, 17);
+        assert_ne!(fp_boot, fp_loaded);
+        assert!(ScriptFingerprint::from_header_bytes(&hdr[..GDSCRIPT_FINGERPRINT_LEN - 1]).is_none());
     }
 }
