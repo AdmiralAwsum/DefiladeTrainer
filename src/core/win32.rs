@@ -361,8 +361,8 @@ impl Drop for ProcessHandle {
     }
 }
 
-/// Finds the first running process whose executable name matches `target_name` (case-insensitive).
-pub fn find_process_by_name(target_name: &str) -> Result<Option<ProcessInfo>, String> {
+/// Finds all running processes whose executable name matches `target_name` (case-insensitive).
+pub fn find_all_processes_by_name(target_name: &str) -> Result<Vec<ProcessInfo>, String> {
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
         .map_err(|e| format!("CreateToolhelp32Snapshot(PROCESS) failed: {e}"))?;
     let _guard = HandleGuard(snap);
@@ -371,22 +371,31 @@ pub fn find_process_by_name(target_name: &str) -> Result<Option<ProcessInfo>, St
     entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
 
     if unsafe { Process32FirstW(snap, &mut entry) }.is_err() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
+    let mut out = Vec::new();
     loop {
         let name = utf16_cstr(&entry.szExeFile);
         if name.eq_ignore_ascii_case(target_name) {
-            return Ok(Some(ProcessInfo {
+            out.push(ProcessInfo {
                 pid: entry.th32ProcessID,
                 name,
-            }));
+            });
         }
         if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
             break;
         }
     }
-    Ok(None)
+    Ok(out)
+}
+
+/// Finds the first running process whose executable name matches `target_name` (case-insensitive).
+#[allow(dead_code)]
+pub fn find_process_by_name(target_name: &str) -> Result<Option<ProcessInfo>, String> {
+    Ok(find_all_processes_by_name(target_name)?
+        .into_iter()
+        .next())
 }
 
 /// Finds a loaded module in `pid` matching `module_name` (case-insensitive).

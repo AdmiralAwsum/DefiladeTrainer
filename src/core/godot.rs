@@ -388,6 +388,7 @@ impl GodotRuntime {
         }
     }
 
+    #[allow(dead_code)]
     pub fn clear_cache(&mut self) {
         self.scripts_by_ptr.clear();
         self.ptrs_by_path.clear();

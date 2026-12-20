@@ -14,6 +14,8 @@ use crate::shared::{CheatId, FeatureAvailability, MatchTelemetry, OneShotAction}
 
 const PATH_GAME: &str = "res://scripts/core/game.gd";
 const PATH_NET: &str = "res://scripts/core/net.gd";
+const PATH_SOLO_SPLIT: &str = "res://scripts/core/solo_split.gd";
+const PATH_MP_SPLIT: &str = "res://scripts/core/mp_split.gd";
 const PATH_RTS_CONQUEST: &str = "res://scripts/modes/rts_conquest.gd";
 const PATH_CONQUEST: &str = "res://scripts/modes/conquest.gd";
 const PATH_SUPPLY_NET: &str = "res://scripts/logistics/supply_net.gd";
@@ -87,6 +89,7 @@ impl FeatureState {
     }
 
     /// Resets local tracking state when the target process exits.
+    #[allow(dead_code)]
     pub fn reset_on_process_exit(&mut self) {
         for val in self.enabled.values_mut() {
             *val = false;
@@ -200,6 +203,55 @@ impl FeatureState {
         }
     }
 
+    /// Syncs desired toggle state and targets onto this process's `FeatureState`.
+    pub fn sync_from_desired(
+        &mut self,
+        enabled: &BTreeMap<CheatId, bool>,
+        speed: f64,
+        supply_target: f64,
+        ui_only: bool,
+    ) {
+        self.game_speed_target = speed.clamp(0.1, 20.0);
+        self.unlimited_supply_target = supply_target.max(0.0);
+        for &id in CheatId::ALL {
+            let want = enabled.get(&id).copied().unwrap_or(false);
+            self.enabled
+                .insert(id, if ui_only { want && is_ui_companion_cheat(id) } else { want });
+        }
+    }
+
+    /// Runs UI/visual-only companion hooks on the `SoloSplit` window process (never authoritative sim).
+    pub fn tick_ui_companion(
+        &mut self,
+        proc: &ProcessHandle,
+        anchors: &ResolvedAnchors,
+        rt: &mut GodotRuntime,
+        player_team: i64,
+        in_match: bool,
+        in_campaign: bool,
+    ) -> Result<(), String> {
+        rt.refresh_scripts_if_stale(proc, anchors, std::time::Duration::from_secs(2))?;
+        let mut dummy = MatchTelemetry::default();
+        self.process_engine_speed(proc, anchors, &mut dummy)?;
+        if in_match {
+            self.process_support_and_drones(proc, anchors, rt, player_team, &mut dummy)?;
+            self.process_research(proc, anchors, rt, in_campaign, player_team, &mut dummy)?;
+            let eco_insts = if in_campaign {
+                rt.instances_of(proc, anchors, PATH_CAMPAIGN_ECONOMY)
+            } else {
+                Vec::new()
+            };
+            self.process_unit_cap(proc, anchors, rt, in_campaign, &eco_insts, &mut dummy)?;
+            let camp_insts = if in_campaign {
+                rt.instances_of(proc, anchors, PATH_CAMPAIGN)
+            } else {
+                Vec::new()
+            };
+            self.process_fog_of_war(proc, anchors, rt, in_campaign, &camp_insts)?;
+        }
+        Ok(())
+    }
+
     /// Runs one continuous tick: refreshes scripts, reads telemetry, updates availability, and applies active cheats.
     pub fn tick(
         &mut self,
@@ -210,13 +262,21 @@ impl FeatureState {
         rt.refresh_scripts_if_stale(proc, anchors, std::time::Duration::from_secs(2))?;
 
         let mut telemetry = MatchTelemetry::default();
-        let mp_blocked = is_multiplayer_active(proc, rt);
+        let session = classify_session(proc, anchors, rt);
+        let mp_blocked = matches!(session, SplitSessionKind::Multiplayer);
         self.multiplayer_blocked = mp_blocked;
         telemetry.multiplayer_blocked = mp_blocked;
         if mp_blocked {
             self.restore_all_cheats_and_disable(proc, anchors, rt)?;
             telemetry.in_match = false;
             telemetry.mode_label = "MULTIPLAYER".to_string();
+            let availability = compute_availability(anchors, rt, &telemetry);
+            return Ok((telemetry, availability));
+        }
+        if matches!(session, SplitSessionKind::SoloSplitWindowLoading { .. }) {
+            telemetry.solo_split_loading = true;
+            telemetry.in_match = false;
+            telemetry.mode_label = "LOADING BATTLE".to_string();
             let availability = compute_availability(anchors, rt, &telemetry);
             return Ok((telemetry, availability));
         }
@@ -413,7 +473,7 @@ impl FeatureState {
         action: OneShotKind,
     ) -> Result<String, String> {
         rt.refresh_scripts(proc, anchors)?;
-        if is_multiplayer_active(proc, rt) {
+        if matches!(classify_session(proc, anchors, rt), SplitSessionKind::Multiplayer) {
             self.multiplayer_blocked = true;
             return Err("Disabled in multiplayer sessions (offline single-player only)".to_string());
         }
@@ -648,7 +708,21 @@ impl FeatureState {
                         && !view.get_bool(&meta, "dead").unwrap_or(true)
                     {
                         let cur_hp = view.get_f64(&meta, "hp").unwrap_or(100.0);
-                        let target_hp = if self.is_enabled(CheatId::GodMode) {
+                        let being_dragged = view.get_bool(&meta, "being_dragged").unwrap_or(false);
+                        let has_evac_job = view.get_object_ptr(&meta, "evac_job").is_some();
+                        let still_downed = view.get_bool(&meta, "downed").unwrap_or(false)
+                            && (being_dragged || has_evac_job);
+                        let target_hp = if self.is_enabled(CheatId::GodMode) && !still_downed {
+                            self.restore
+                                .soldier_hp
+                                .entry(view.owner_id)
+                                .or_insert_with(|| {
+                                    if cur_hp > 200.0 {
+                                        100.0
+                                    } else {
+                                        cur_hp.max(100.0)
+                                    }
+                                });
                             10000.0
                         } else {
                             cur_hp.max(100.0)
@@ -656,8 +730,6 @@ impl FeatureState {
                         let _ = view.set_f64(proc, &meta, "hp", target_hp);
                         let _ = view.set_f64(proc, &meta, "downed_t", 0.0);
                         let _ = view.set_i64(proc, &meta, "down_count", 0);
-                        let being_dragged = view.get_bool(&meta, "being_dragged").unwrap_or(false);
-                        let has_evac_job = view.get_object_ptr(&meta, "evac_job").is_some();
                         if !being_dragged && !has_evac_job {
                             let _ = view.set_bool(proc, &meta, "downed", false);
                         }
@@ -674,6 +746,16 @@ impl FeatureState {
                     {
                         let cur_hp = view.get_f64(&meta, "hp").unwrap_or(300.0);
                         let target_hp = if self.is_enabled(CheatId::GodMode) {
+                            self.restore
+                                .vehicle_hp
+                                .entry(view.owner_id)
+                                .or_insert_with(|| {
+                                    if cur_hp > 5000.0 {
+                                        300.0
+                                    } else {
+                                        cur_hp.max(300.0)
+                                    }
+                                });
                             50000.0
                         } else {
                             cur_hp.max(300.0)
@@ -2500,10 +2582,138 @@ pub enum OneShotKind {
     SetPlayerManpower(f64),
 }
 
-fn is_multiplayer_active(proc: &ProcessHandle, rt: &GodotRuntime) -> bool {
-    rt.read_static_var(proc, PATH_NET, "role")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitSessionKind {
+    StandaloneOffline,
+    SoloSplitWindowLoading { child_pid: u32 },
+    SoloSplitWindow { child_pid: u32 },
+    SoloSplitSimHost { window_pid: Option<u32> },
+    Multiplayer,
+}
+
+pub fn is_ui_companion_cheat(id: CheatId) -> bool {
+    matches!(
+        id,
+        CheatId::GameSpeedOverride
+            | CheatId::ZeroSupportCooldowns
+            | CheatId::UnlockAllResearch
+            | CheatId::BypassUnitCap
+            | CheatId::RevealMapFog
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn classify_session_flags(
+    net_role: i64,
+    solo_is_child: bool,
+    child_pid: i64,
+    joined: bool,
+    window_pid: i64,
+    desc_has_mp: bool,
+    mp_split_child: bool,
+    mp_split_active: bool,
+    net_clients_len: usize,
+) -> SplitSessionKind {
+    if solo_is_child {
+        if !mp_split_child && !desc_has_mp && net_clients_len <= 1 {
+            let win = u32::try_from(window_pid).ok().filter(|&p| p > 0);
+            SplitSessionKind::SoloSplitSimHost { window_pid: win }
+        } else {
+            SplitSessionKind::Multiplayer
+        }
+    } else if !mp_split_active && child_pid > 0 {
+        if let Ok(cpid) = u32::try_from(child_pid) {
+            if joined {
+                SplitSessionKind::SoloSplitWindow { child_pid: cpid }
+            } else {
+                SplitSessionKind::SoloSplitWindowLoading { child_pid: cpid }
+            }
+        } else {
+            SplitSessionKind::Multiplayer
+        }
+    } else if net_role == 0 && !mp_split_active {
+        SplitSessionKind::StandaloneOffline
+    } else {
+        SplitSessionKind::Multiplayer
+    }
+}
+
+pub fn classify_session(
+    proc: &ProcessHandle,
+    anchors: &ResolvedAnchors,
+    rt: &GodotRuntime,
+) -> SplitSessionKind {
+    let net_role = rt
+        .read_static_var(proc, PATH_NET, "role")
         .and_then(|(_, v)| v.as_i64())
-        .is_some_and(|r| r != 0)
+        .unwrap_or(0);
+    let solo_is_child = rt
+        .read_static_var(proc, PATH_SOLO_SPLIT, "is_child")
+        .and_then(|(_, v)| v.as_bool())
+        .unwrap_or(false);
+    let mp_split_child = rt
+        .read_static_var(proc, PATH_MP_SPLIT, "child")
+        .and_then(|(_, v)| v.as_bool())
+        .unwrap_or(false);
+
+    let mut child_pid = -1i64;
+    let mut joined = false;
+    let mut window_pid = -1i64;
+    let mut desc_has_mp = false;
+    if let Some((sp, view)) = rt.instances_of(proc, anchors, PATH_SOLO_SPLIT).first() {
+        if let Some(meta) = rt.script_meta(*sp) {
+            child_pid = view.get_i64(meta, "child_pid").unwrap_or(-1);
+            joined = view.get_bool(meta, "_joined").unwrap_or(false);
+            window_pid = view.get_i64(meta, "_window_pid").unwrap_or(-1);
+            if let Some(desc_dict) = view.get_dict_priv(meta, "_desc") {
+                if let Ok(entries) = read_dict_entries(proc, desc_dict) {
+                    for entry in entries {
+                        if let Ok(Some(k)) = read_variant_string(proc, &entry.key) {
+                            if k == "mp" {
+                                if let Some(mp_dict) = entry.value.as_dict_priv() {
+                                    if dict_is_non_empty(proc, mp_dict) {
+                                        desc_has_mp = true;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mp_split_active = rt
+        .instances_of(proc, anchors, PATH_MP_SPLIT)
+        .first()
+        .and_then(|(sp, view)| {
+            rt.script_meta(*sp)
+                .and_then(|m| view.get_bool(m, "active"))
+        })
+        .unwrap_or(false);
+
+    let net_clients_len = rt
+        .instances_of(proc, anchors, PATH_NET)
+        .first()
+        .and_then(|(sp, view)| {
+            let meta = rt.script_meta(*sp)?;
+            let clients_dict = view.get_dict_priv(meta, "clients")?;
+            read_dict_entries(proc, clients_dict).ok().map(|v| v.len())
+        })
+        .unwrap_or(0);
+
+    classify_session_flags(
+        net_role,
+        solo_is_child,
+        child_pid,
+        joined,
+        window_pid,
+        desc_has_mp,
+        mp_split_child,
+        mp_split_active,
+        net_clients_len,
+    )
 }
 
 pub fn mode_label_for_config(
@@ -3382,5 +3592,53 @@ mod tests {
         assert_eq!(mode_label_for_config(Some(9), false, false, 0, false, -1), "SURVIVAL");
         assert_eq!(mode_label_for_config(Some(11), false, false, 0, false, -1), "BATTLE ROYALE");
         assert_eq!(mode_label_for_config(Some(1), false, false, 0, false, -1), "CONQUEST");
+    }
+
+    #[test]
+    fn classifies_solo_split_and_multiplayer_sessions() {
+        assert_eq!(
+            classify_session_flags(0, false, -1, false, -1, false, false, false, 0),
+            SplitSessionKind::StandaloneOffline
+        );
+        assert_eq!(
+            classify_session_flags(0, false, 53396, false, -1, false, false, false, 0),
+            SplitSessionKind::SoloSplitWindowLoading { child_pid: 53396 }
+        );
+        assert_eq!(
+            classify_session_flags(2, false, 53396, true, -1, false, false, false, 0),
+            SplitSessionKind::SoloSplitWindow { child_pid: 53396 }
+        );
+        assert_eq!(
+            classify_session_flags(1, true, -1, false, 45040, false, false, false, 1),
+            SplitSessionKind::SoloSplitSimHost {
+                window_pid: Some(45040)
+            }
+        );
+        // Direct MP (client / host)
+        assert_eq!(
+            classify_session_flags(2, false, -1, false, -1, false, false, false, 0),
+            SplitSessionKind::Multiplayer
+        );
+        assert_eq!(
+            classify_session_flags(1, false, -1, false, -1, false, false, false, 1),
+            SplitSessionKind::Multiplayer
+        );
+        // MpSplit window & child variants
+        assert_eq!(
+            classify_session_flags(2, false, 53396, true, -1, false, false, true, 0),
+            SplitSessionKind::Multiplayer
+        );
+        assert_eq!(
+            classify_session_flags(1, true, -1, false, 45040, false, true, false, 1),
+            SplitSessionKind::Multiplayer
+        );
+        assert_eq!(
+            classify_session_flags(1, true, -1, false, 45040, true, false, false, 1),
+            SplitSessionKind::Multiplayer
+        );
+        assert_eq!(
+            classify_session_flags(1, true, -1, false, 45040, false, false, false, 2),
+            SplitSessionKind::Multiplayer
+        );
     }
 }

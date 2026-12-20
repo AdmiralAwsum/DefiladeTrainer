@@ -195,6 +195,7 @@ pub struct FeatureAvailability {
 #[derive(Debug, Clone, Default)]
 pub struct MatchTelemetry {
     pub in_match: bool,
+    pub solo_split_loading: bool,
     pub multiplayer_blocked: bool,
     pub in_campaign: bool,
     pub has_conquest: bool,
@@ -231,6 +232,8 @@ pub struct MatchTelemetry {
 pub struct TrainerSnapshot {
     pub attached: bool,
     pub pid: Option<u32>,
+    pub ui_pid: Option<u32>,
+    pub is_solo_split: bool,
     pub process_name: String,
     pub module_base: u64,
     pub module_size: usize,
@@ -262,6 +265,8 @@ impl Default for TrainerSnapshot {
         Self {
             attached: false,
             pid: None,
+            ui_pid: None,
+            is_solo_split: false,
             process_name: "Defilade.exe".to_string(),
             module_base: 0,
             module_size: 0,

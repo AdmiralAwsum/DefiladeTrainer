@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "console")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod core;
 mod shared;
@@ -9,16 +9,21 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::core::aob::scan_all_anchors;
-use crate::core::godot::GodotRuntime;
-use crate::core::win32::{find_module_by_name, find_process_by_name, ProcessHandle};
+use crate::core::aob::{scan_all_anchors, ResolvedAnchors};
+use crate::core::godot::{read_array_variants, write_array_f64, GodotRuntime};
+use crate::core::win32::{find_module_by_name, ProcessHandle};
 use crate::core::{CoreEngine, TARGET_PROCESS_NAME};
-use crate::shared::{CheatId, TrainerCommand, TrainerSnapshot};
+use crate::shared::{CheatId, OneShotAction, TrainerCommand, TrainerSnapshot};
 use crate::ui::TrainerApp;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--verify-live") {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
         std::process::exit(run_verify_live());
     }
 
@@ -89,18 +94,20 @@ where
     }
 }
 
-fn inspect_soldier_hps_by_team(player_team: i64) -> Result<(Vec<f64>, Vec<f64>), String> {
-    let proc_info = find_process_by_name(TARGET_PROCESS_NAME)?
-        .ok_or_else(|| "Defilade.exe not found".to_string())?;
-    let module = find_module_by_name(proc_info.pid, TARGET_PROCESS_NAME)?
-        .ok_or_else(|| "Defilade.exe module not found".to_string())?;
-    let proc = ProcessHandle::open(proc_info.pid)?;
+fn open_pid_runtime(pid: u32) -> Result<(ProcessHandle, ResolvedAnchors, GodotRuntime), String> {
+    let module = find_module_by_name(pid, TARGET_PROCESS_NAME)?
+        .ok_or_else(|| format!("Defilade.exe module not found in PID {pid}"))?;
+    let proc = ProcessHandle::open(pid)?;
     let (anchors_opt, _, err) = scan_all_anchors(&proc, module.base);
     let mut anchors = anchors_opt.ok_or_else(|| err.unwrap_or_else(|| "AOB failed".to_string()))?;
     anchors.refresh_singletons(&proc);
-
     let mut rt = GodotRuntime::new();
     rt.refresh_scripts(&proc, &anchors)?;
+    Ok((proc, anchors, rt))
+}
+
+fn inspect_soldier_hps_by_team(pid: u32, player_team: i64) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let (proc, anchors, rt) = open_pid_runtime(pid)?;
     let instances = rt.instances_of(&proc, &anchors, "res://scripts/units/soldier.gd");
 
     let mut player_hps = Vec::new();
@@ -127,18 +134,60 @@ fn inspect_soldier_hps_by_team(player_team: i64) -> Result<(Vec<f64>, Vec<f64>),
     Ok((player_hps, enemy_hps))
 }
 
-fn inspect_fog_shroud_floor() -> Result<(Option<f64>, Option<bool>), String> {
-    let proc_info = find_process_by_name(TARGET_PROCESS_NAME)?
-        .ok_or_else(|| "Defilade.exe not found".to_string())?;
-    let module = find_module_by_name(proc_info.pid, TARGET_PROCESS_NAME)?
-        .ok_or_else(|| "Defilade.exe module not found".to_string())?;
-    let proc = ProcessHandle::open(proc_info.pid)?;
-    let (anchors_opt, _, err) = scan_all_anchors(&proc, module.base);
-    let mut anchors = anchors_opt.ok_or_else(|| err.unwrap_or_else(|| "AOB failed".to_string()))?;
-    anchors.refresh_singletons(&proc);
+fn inspect_soldier_nerves_by_team(pid: u32, player_team: i64) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let (proc, anchors, rt) = open_pid_runtime(pid)?;
+    let mut p_nerves = Vec::new();
+    let mut e_nerves = Vec::new();
+    for (sp, inst) in rt.instances_of(&proc, &anchors, "res://scripts/units/soldier.gd") {
+        let Some(meta) = rt.script_meta(sp) else {
+            continue;
+        };
+        if inst.get_bool(meta, "dead") == Some(true) {
+            continue;
+        }
+        let Some(team) = inst.get_i64(meta, "team") else {
+            continue;
+        };
+        let Some(nerve) = inst.get_f64(meta, "nerve") else {
+            continue;
+        };
+        if team == player_team {
+            p_nerves.push(nerve);
+        } else {
+            e_nerves.push(nerve);
+        }
+    }
+    Ok((p_nerves, e_nerves))
+}
 
-    let mut rt = GodotRuntime::new();
-    rt.refresh_scripts(&proc, &anchors)?;
+fn inspect_vehicle_hps_by_team(pid: u32, player_team: i64) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let (proc, anchors, rt) = open_pid_runtime(pid)?;
+    let mut p_hps = Vec::new();
+    let mut e_hps = Vec::new();
+    for (sp, inst) in rt.instances_of(&proc, &anchors, "res://scripts/vehicles/vehicle.gd") {
+        let Some(meta) = rt.script_meta(sp) else {
+            continue;
+        };
+        if inst.get_bool(meta, "dead") == Some(true) {
+            continue;
+        }
+        let Some(team) = inst.get_i64(meta, "team") else {
+            continue;
+        };
+        let Some(hp) = inst.get_f64(meta, "hp") else {
+            continue;
+        };
+        if team == player_team {
+            p_hps.push(hp);
+        } else {
+            e_hps.push(hp);
+        }
+    }
+    Ok((p_hps, e_hps))
+}
+
+fn inspect_fog_shroud_floor(pid: u32) -> Result<(Option<f64>, Option<bool>), String> {
+    let (proc, anchors, rt) = open_pid_runtime(pid)?;
     let floor = rt
         .instances_of(&proc, &anchors, "res://scripts/ui/fog_shroud.gd")
         .into_iter()
@@ -153,18 +202,101 @@ fn inspect_fog_shroud_floor() -> Result<(Option<f64>, Option<bool>), String> {
     Ok((floor, black_on))
 }
 
-fn discover_trench_patch_site() -> Result<Option<(usize, i32, i32)>, String> {
-    let proc_info = find_process_by_name(TARGET_PROCESS_NAME)?
-        .ok_or_else(|| "Defilade.exe not found".to_string())?;
-    let module = find_module_by_name(proc_info.pid, TARGET_PROCESS_NAME)?
-        .ok_or_else(|| "Defilade.exe module not found".to_string())?;
-    let proc = ProcessHandle::open(proc_info.pid)?;
-    let (anchors_opt, _, err) = scan_all_anchors(&proc, module.base);
-    let mut anchors = anchors_opt.ok_or_else(|| err.unwrap_or_else(|| "AOB failed".to_string()))?;
-    anchors.refresh_singletons(&proc);
+fn inspect_engine_time_scale(pid: u32) -> Result<f64, String> {
+    let (proc, anchors, _) = open_pid_runtime(pid)?;
+    proc.read_val::<f64>(anchors.engine_singleton + 0x50)
+}
 
-    let mut rt = GodotRuntime::new();
-    rt.refresh_scripts(&proc, &anchors)?;
+fn inspect_army_cap_shell_off(pid: u32) -> Result<Option<bool>, String> {
+    let (proc, _, rt) = open_pid_runtime(pid)?;
+    Ok(rt
+        .read_static_var(&proc, "res://scripts/logistics/army_cap.gd", "shell_off")
+        .and_then(|(_, v)| v.as_bool()))
+}
+
+fn inspect_command_free_strikes(pid: u32) -> Result<Option<bool>, String> {
+    let (proc, anchors, rt) = open_pid_runtime(pid)?;
+    Ok(rt
+        .instances_of(&proc, &anchors, "res://scripts/ui/command.gd")
+        .into_iter()
+        .next()
+        .and_then(|(sp, i)| {
+            let meta = rt.script_meta(sp)?;
+            i.get_bool(meta, "free_strikes")
+        }))
+}
+
+fn inspect_supply_manpower(pid: u32, player_team: i64) -> Result<(Option<f64>, Option<f64>, Option<f64>, Option<f64>), String> {
+    let (proc, anchors, rt) = open_pid_runtime(pid)?;
+    let Some((sp, view)) = rt
+        .instances_of(&proc, &anchors, "res://scripts/logistics/supply_net.gd")
+        .into_iter()
+        .next()
+    else {
+        return Ok((None, None, None, None));
+    };
+    let Some(meta) = rt.script_meta(sp) else {
+        return Ok((None, None, None, None));
+    };
+    let read_team = |field: &str, want_player: bool| -> Option<f64> {
+        let arr = view.get_array_priv(meta, field)?;
+        let (_, _, vars) = read_array_variants(&proc, arr).ok()?;
+        for (i, v) in vars.iter().enumerate() {
+            if (i as i64 == player_team) == want_player {
+                if let Some(val) = v.as_f64() {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    };
+    Ok((
+        read_team("supply", true),
+        read_team("supply", false),
+        read_team("manpower", true),
+        read_team("manpower", false),
+    ))
+}
+
+fn restore_enemy_supply_manpower_direct(
+    pid: u32,
+    player_team: i64,
+    orig_es: Option<f64>,
+    orig_emp: Option<f64>,
+) -> Result<(), String> {
+    let (proc, anchors, rt) = open_pid_runtime(pid)?;
+    for (sp, view) in rt.instances_of(&proc, &anchors, "res://scripts/logistics/supply_net.gd") {
+        let Some(meta) = rt.script_meta(sp) else {
+            continue;
+        };
+        if let Some(es) = orig_es {
+            if let Some(arr) = view.get_array_priv(meta, "supply") {
+                if let Ok((_, _, vars)) = read_array_variants(&proc, arr) {
+                    for i in 0..vars.len() {
+                        if i as i64 != player_team {
+                            let _ = write_array_f64(&proc, arr, i, es);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(emp) = orig_emp {
+            if let Some(arr) = view.get_array_priv(meta, "manpower") {
+                if let Ok((_, _, vars)) = read_array_variants(&proc, arr) {
+                    for i in 0..vars.len() {
+                        if i as i64 != player_team {
+                            let _ = write_array_f64(&proc, arr, i, emp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn discover_trench_patch_site(pid: u32) -> Result<Option<(usize, i32, i32)>, String> {
+    let (proc, _, rt) = open_pid_runtime(pid)?;
 
     let Some(fn_ptr) = rt.find_function_ptr("res://scripts/world/trench.gd", "_tick_works") else {
         return Ok(None);
@@ -181,18 +313,8 @@ fn discover_trench_patch_site() -> Result<Option<(usize, i32, i32)>, String> {
     Ok(Some((word_idx, orig_word, fallthrough_ip)))
 }
 
-fn inspect_bytecode_hooks(trench_word_idx: Option<usize>) -> Result<(Option<i32>, Option<u64>), String> {
-    let proc_info = find_process_by_name(TARGET_PROCESS_NAME)?
-        .ok_or_else(|| "Defilade.exe not found".to_string())?;
-    let module = find_module_by_name(proc_info.pid, TARGET_PROCESS_NAME)?
-        .ok_or_else(|| "Defilade.exe module not found".to_string())?;
-    let proc = ProcessHandle::open(proc_info.pid)?;
-    let (anchors_opt, _, err) = scan_all_anchors(&proc, module.base);
-    let mut anchors = anchors_opt.ok_or_else(|| err.unwrap_or_else(|| "AOB failed".to_string()))?;
-    anchors.refresh_singletons(&proc);
-
-    let mut rt = GodotRuntime::new();
-    rt.refresh_scripts(&proc, &anchors)?;
+fn inspect_bytecode_hooks(pid: u32, trench_word_idx: Option<usize>) -> Result<(Option<i32>, Option<u64>), String> {
+    let (proc, _, rt) = open_pid_runtime(pid)?;
 
     let trench_target = trench_word_idx.and_then(|idx| {
         rt.find_function_ptr("res://scripts/world/trench.gd", "_tick_works")
@@ -226,8 +348,13 @@ fn run_verify_live() -> i32 {
     };
 
     println!(
-        "Attached: {} (PID: {:?}, Base: 0x{:X}, Size: {} bytes)",
-        base_snap.attached, base_snap.pid, base_snap.module_base, base_snap.module_size
+        "Attached: {} (SIM PID: {:?}, UI PID: {:?}, SoloSplit: {}, Base: 0x{:X}, Size: {} bytes)",
+        base_snap.attached,
+        base_snap.pid,
+        base_snap.ui_pid,
+        base_snap.is_solo_split,
+        base_snap.module_base,
+        base_snap.module_size
     );
     for a in &base_snap.aob_anchors {
         println!(
@@ -245,6 +372,13 @@ fn run_verify_live() -> i32 {
         engine.shutdown();
         return 1;
     }
+
+    let Some(sim_pid) = base_snap.pid else {
+        eprintln!("FAIL: Missing primary PID");
+        engine.shutdown();
+        return 1;
+    };
+    let ui_pid = base_snap.ui_pid;
 
     let t0 = &base_snap.telemetry;
     println!(
@@ -290,7 +424,7 @@ fn run_verify_live() -> i32 {
 
     let mut failures = 0usize;
 
-    // 1. Verify Game Speed Override + Restore
+    // 1. Verify Game Speed Override + Restore (SIM + UI)
     let orig_speed = t0.current_time_scale.unwrap_or(1.0);
     let _ = tx.send(TrainerCommand::SetGameSpeed(2.5));
     let _ = tx.send(TrainerCommand::SetCheatEnabled(CheatId::GameSpeedOverride, true));
@@ -301,20 +435,22 @@ fn run_verify_live() -> i32 {
             .unwrap_or(false)
     })
     .unwrap();
+    let ui_speed = ui_pid.and_then(|up| inspect_engine_time_scale(up).ok());
     println!(
-        "[Check 1] GameSpeed ON -> current_time_scale={:?} (expected ~2.5)",
-        s_speed.telemetry.current_time_scale
+        "[Check 1] GameSpeed ON -> sim={:?}, ui={:?} (expected ~2.5)",
+        s_speed.telemetry.current_time_scale, ui_speed
     );
     if s_speed
         .telemetry
         .current_time_scale
         .map(|v| (v - 2.5).abs() >= 0.05)
         .unwrap_or(true)
+        || ui_speed.is_some_and(|v| (v - 2.5).abs() >= 0.05)
     {
         failures += 1;
     }
 
-    // 2. Verify Bypass Unit Cap (MenCap + ArmyCap)
+    // 2. Verify Bypass Unit Cap (MenCap + ArmyCap on SIM + UI)
     let orig_cap = t0.men_cap_limit;
     let orig_army_off = t0.army_cap_disabled;
     let _ = tx.send(TrainerCommand::SetCheatEnabled(CheatId::BypassUnitCap, true));
@@ -323,20 +459,23 @@ fn run_verify_live() -> i32 {
             && (orig_army_off.is_none() || s.telemetry.army_cap_disabled == Some(true))
     })
     .unwrap();
+    let ui_army_off = ui_pid.and_then(|up| inspect_army_cap_shell_off(up).ok().flatten());
     println!(
-        "[Check 2] BypassUnitCap ON -> men_cap_limit={:?} (orig={:?}), army_cap_disabled={:?} (orig={:?})",
+        "[Check 2] BypassUnitCap ON -> men_cap_limit={:?} (orig={:?}), sim_army_cap_off={:?}, ui_army_cap_off={:?} (orig={:?})",
         s_cap.telemetry.men_cap_limit,
         orig_cap,
         s_cap.telemetry.army_cap_disabled,
+        ui_army_off,
         orig_army_off
     );
     if s_cap.telemetry.men_cap_limit.unwrap_or(0) != 0
         || (orig_army_off.is_some() && s_cap.telemetry.army_cap_disabled != Some(true))
+        || (ui_pid.is_some() && ui_army_off == Some(false))
     {
         failures += 1;
     }
 
-    // 3. Verify Zero Support Cooldowns (free_strikes)
+    // 3. Verify Zero Support Cooldowns (free_strikes on SIM + UI)
     if t0.free_strikes_active.is_some() {
         let _ = tx.send(TrainerCommand::SetCheatEnabled(
             CheatId::ZeroSupportCooldowns,
@@ -346,24 +485,28 @@ fn run_verify_live() -> i32 {
             s.telemetry.free_strikes_active == Some(true)
         })
         .unwrap();
+        let ui_free = ui_pid.and_then(|up| inspect_command_free_strikes(up).ok().flatten());
         println!(
-            "[Check 3] ZeroSupportCooldowns ON -> free_strikes_active={:?}",
-            s_strike.telemetry.free_strikes_active
+            "[Check 3] ZeroSupportCooldowns ON -> sim_free={:?}, ui_free={:?}",
+            s_strike.telemetry.free_strikes_active, ui_free
         );
-        if s_strike.telemetry.free_strikes_active != Some(true) {
+        if s_strike.telemetry.free_strikes_active != Some(true)
+            || (ui_pid.is_some() && ui_free != Some(true))
+        {
             failures += 1;
         }
     } else {
         println!("[Check 3] ZeroSupportCooldowns skipped (no live CommandLayer in current view)");
     }
 
-    // 4. Verify Reveal Map / Fog of War
-    let fog_before = inspect_fog_shroud_floor().ok();
+    // 4. Verify Reveal Map / Fog of War (check UI PID if SoloSplit, else SIM PID)
+    let fog_pid = ui_pid.unwrap_or(sim_pid);
+    let fog_before = inspect_fog_shroud_floor(fog_pid).ok();
     let _ = tx.send(TrainerCommand::SetCheatEnabled(CheatId::RevealMapFog, true));
-    thread::sleep(Duration::from_millis(200));
-    let fog_during = inspect_fog_shroud_floor().ok();
+    thread::sleep(Duration::from_millis(220));
+    let fog_during = inspect_fog_shroud_floor(fog_pid).ok();
     println!(
-        "[Check 4] RevealMapFog -> before={:?}, during={:?}",
+        "[Check 4] RevealMapFog (pid={fog_pid}) -> before={:?}, during={:?}",
         fog_before, fog_during
     );
     if matches!(fog_before, Some((Some(_), _))) {
@@ -376,15 +519,15 @@ fn run_verify_live() -> i32 {
         }
     }
 
-    // 5. Verify God Mode + STRICT Faction Isolation (Player vs Enemy)
+    // 5. Verify God Mode + STRICT Faction Isolation (Soldiers + Vehicles on SIM)
     let _ = tx.send(TrainerCommand::SetCheatEnabled(CheatId::GodMode, true));
     thread::sleep(Duration::from_millis(220));
-    match inspect_soldier_hps_by_team(t0.player_team) {
+    match inspect_soldier_hps_by_team(sim_pid, t0.player_team) {
         Ok((p_hps, e_hps)) => {
             let p_god = p_hps.iter().filter(|&&h| h >= 9999.0).count();
             let e_god = e_hps.iter().filter(|&&h| h > 200.0).count();
             println!(
-                "[Check 5] GodMode Faction Isolation -> player_soldiers={} ({} at >=9999 HP), enemy_soldiers={} ({} leaked >200 HP)",
+                "[Check 5a] GodMode Soldiers -> player={} ({} >=9999 HP), enemy={} ({} leaked >200 HP)",
                 p_hps.len(),
                 p_god,
                 e_hps.len(),
@@ -395,16 +538,108 @@ fn run_verify_live() -> i32 {
             }
         }
         Err(e) => {
-            eprintln!("[Check 5] GodMode inspect error: {e}");
+            eprintln!("[Check 5a] GodMode soldiers error: {e}");
+            failures += 1;
+        }
+    }
+    match inspect_vehicle_hps_by_team(sim_pid, t0.player_team) {
+        Ok((pv_hps, ev_hps)) => {
+            let pv_god = pv_hps.iter().filter(|&&h| h >= 49999.0).count();
+            let ev_god = ev_hps.iter().filter(|&&h| h > 5000.0).count();
+            println!(
+                "[Check 5b] GodMode Vehicles -> player={} ({} >=49999 HP), enemy={} ({} leaked >5000 HP)",
+                pv_hps.len(),
+                pv_god,
+                ev_hps.len(),
+                ev_god
+            );
+            if ev_god > 0 || (!pv_hps.is_empty() && pv_god == 0) {
+                failures += 1;
+            }
+        }
+        Err(e) => {
+            eprintln!("[Check 5b] GodMode vehicles error: {e}");
             failures += 1;
         }
     }
 
-    // 6. Verify Unlimited Ammo, Unlimited Grenades, Max Morale, No Bleedout, Instant Construction, Unlock Research, Instant Deployment
-    let trench_site = discover_trench_patch_site().ok().flatten();
+    // 6. Verify Economy Setters + Freeze Enemy Supplies + Restore
+    let (orig_ps, orig_es, orig_pm, orig_em) =
+        inspect_supply_manpower(sim_pid, t0.player_team).unwrap_or((None, None, None, None));
+    if let Some(ps0) = orig_ps {
+        let _ = tx.send(TrainerCommand::SetPlayerSupplies(ps0 + 1000.0));
+        let s_ps = wait_for_snapshot(&snapshot, Duration::from_secs(2), |s| {
+            s.telemetry
+                .player_supplies
+                .is_some_and(|v| (v - (ps0 + 1000.0)).abs() < 25.0)
+        });
+        thread::sleep(Duration::from_millis(350));
+        let ui_ps = ui_pid
+            .and_then(|up| inspect_supply_manpower(up, t0.player_team).ok())
+            .and_then(|(s, _, _, _)| s);
+        let sim_ps = s_ps.as_ref().and_then(|s| s.telemetry.player_supplies);
+        println!(
+            "[Check 6a] SetPlayerSupplies -> orig={ps0:.1}, sim={sim_ps:?}, ui_replicated={ui_ps:?}"
+        );
+        if sim_ps.is_none_or(|v| v < ps0 + 900.0) {
+            failures += 1;
+        }
+        let _ = tx.send(TrainerCommand::SetPlayerSupplies(ps0));
+    }
+    if let Some(pm0) = orig_pm {
+        let _ = tx.send(TrainerCommand::SetPlayerManpower(pm0 + 10.0));
+        let s_pm = wait_for_snapshot(&snapshot, Duration::from_secs(2), |s| {
+            s.telemetry
+                .player_manpower
+                .is_some_and(|v| v >= pm0 + 9.0)
+        });
+        let sim_pm = s_pm.as_ref().and_then(|s| s.telemetry.player_manpower);
+        println!("[Check 6b] SetPlayerManpower -> orig={pm0:.1}, sim={sim_pm:?}");
+        if sim_pm.is_none_or(|v| v < pm0 + 9.0) {
+            failures += 1;
+        }
+        let _ = tx.send(TrainerCommand::SetPlayerManpower(pm0));
+    }
+    if t0.has_conquest {
+        if let (Some(pt0), Some(et0)) = (t0.player_tickets, t0.enemy_tickets) {
+            let _ = tx.send(TrainerCommand::SetPlayerTickets(pt0 + 25.0));
+            let _ = tx.send(TrainerCommand::SetEnemyTickets(et0 + 25.0));
+            let s_tk = wait_for_snapshot(&snapshot, Duration::from_secs(2), |s| {
+                s.telemetry.player_tickets.is_some_and(|v| (v - (pt0 + 25.0)).abs() < 5.0)
+                    && s.telemetry.enemy_tickets.is_some_and(|v| (v - (et0 + 25.0)).abs() < 5.0)
+            });
+            println!(
+                "[Check 6c] SetTickets -> sim=({:?} vs {:?}) (orig={pt0} vs {et0})",
+                s_tk.as_ref().and_then(|s| s.telemetry.player_tickets),
+                s_tk.as_ref().and_then(|s| s.telemetry.enemy_tickets)
+            );
+            let _ = tx.send(TrainerCommand::SetPlayerTickets(pt0));
+            let _ = tx.send(TrainerCommand::SetEnemyTickets(et0));
+        }
+    }
+    if t0.has_economy {
+        let _ = tx.send(TrainerCommand::SetCheatEnabled(CheatId::FreezeEnemySupplies, true));
+        let s_frz = wait_for_snapshot(&snapshot, Duration::from_secs(2), |s| {
+            s.telemetry.enemy_supplies.is_some_and(|v| v < 0.1)
+        });
+        let sim_es = s_frz.as_ref().and_then(|s| s.telemetry.enemy_supplies);
+        println!("[Check 6d] FreezeEnemySupplies ON -> sim_enemy_supplies={sim_es:?}");
+        if sim_es.is_none_or(|v| v >= 0.1) {
+            failures += 1;
+        }
+        let _ = tx.send(TrainerCommand::SetCheatEnabled(CheatId::FreezeEnemySupplies, false));
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    // 7. Verify Combat, Deployment, Construction, Research Hooks (SIM + UI) & Heal One-Shot
+    let trench_site = discover_trench_patch_site(sim_pid).ok().flatten();
     let trench_word_idx = trench_site.map(|(idx, _, _)| idx);
-    let hooks_before = inspect_bytecode_hooks(trench_word_idx).ok();
+    let hooks_before = inspect_bytecode_hooks(sim_pid, trench_word_idx).ok();
+    let ui_hooks_before = ui_pid.and_then(|up| inspect_bytecode_hooks(up, None).ok());
     for id in [
+        CheatId::UnlimitedSupplies,
+        CheatId::UnlimitedManpower,
+        CheatId::FreeDeployment,
         CheatId::UnlimitedAmmo,
         CheatId::UnlimitedGrenadesRockets,
         CheatId::NoTrackModuleDamage,
@@ -413,43 +648,68 @@ fn run_verify_live() -> i32 {
         CheatId::InstantDeployment,
         CheatId::InstantConstruction,
         CheatId::UnlockAllResearch,
+        CheatId::ForceEnemyMoraleBreak,
     ] {
         let _ = tx.send(TrainerCommand::SetCheatEnabled(id, true));
     }
-    thread::sleep(Duration::from_millis(250));
-    let hooks_during = inspect_bytecode_hooks(trench_word_idx).ok();
+    thread::sleep(Duration::from_millis(260));
+    let _ = tx.send(TrainerCommand::TriggerOneShot(OneShotAction::HealAllPlayerUnits));
+    thread::sleep(Duration::from_millis(150));
+
+    let hooks_during = inspect_bytecode_hooks(sim_pid, trench_word_idx).ok();
+    let ui_hooks_during = ui_pid.and_then(|up| inspect_bytecode_hooks(up, None).ok());
+    if let Ok((p_n, e_n)) = inspect_soldier_nerves_by_team(sim_pid, t0.player_team) {
+        let p_max = p_n.iter().filter(|&&v| v >= 500.0).count();
+        let e_brk = e_n.iter().filter(|&&v| v <= 0.05).count();
+        println!(
+            "[Check 7a] Morale/Break -> player={} ({} >=500), enemy={} ({} <=0.05)",
+            p_n.len(),
+            p_max,
+            e_n.len(),
+            e_brk
+        );
+        if (!p_n.is_empty() && p_max == 0) || (!e_n.is_empty() && e_brk == 0) {
+            failures += 1;
+        }
+    }
     if let Ok(s_mid) = snapshot.lock() {
         if let Some(err) = &s_mid.last_error {
-            eprintln!("[Check 6] Tick error with active toggles: {err}");
+            eprintln!("[Check 7b] Tick error with active toggles: {err}");
             failures += 1;
         } else if s_mid.telemetry.research_unlocked != Some(true)
             && hooks_before.and_then(|(_, p)| p).is_some()
         {
             eprintln!(
-                "[Check 6] UnlockAllResearch did not report research_unlocked=true: {:?}",
+                "[Check 7b] UnlockAllResearch did not report research_unlocked=true: {:?}",
                 s_mid.telemetry.research_unlocked
             );
             failures += 1;
         } else {
             println!(
-                "[Check 6] Combat/deployment/construction/research active (trench_site={trench_site:?}, hooks before={hooks_before:?}, during={hooks_during:?})."
+                "[Check 7b] Hooks active (trench_site={trench_site:?}, sim before={hooks_before:?}, sim during={hooks_during:?}, ui before={ui_hooks_before:?}, ui during={ui_hooks_during:?})."
             );
         }
     }
     if let (Some((t_b, ptr_b)), Some((t_d, ptr_d))) = (hooks_before, hooks_during) {
         if let Some((_, orig_word, fallthrough_ip)) = trench_site {
             if t_b != Some(orig_word) || t_d != Some(fallthrough_ip) {
-                eprintln!("[Check 6] Trench bytecode hook mismatch: before={t_b:?} (expected {orig_word}), during={t_d:?} (expected {fallthrough_ip})");
+                eprintln!("[Check 7b] Trench bytecode hook mismatch: before={t_b:?} (expected {orig_word}), during={t_d:?} (expected {fallthrough_ip})");
                 failures += 1;
             }
         }
         if ptr_b.is_some() && ptr_b == ptr_d {
-            eprintln!("[Check 6] Research cave pointer did not change: before={ptr_b:?}, during={ptr_d:?}");
+            eprintln!("[Check 7b] SIM research cave pointer did not change: before={ptr_b:?}, during={ptr_d:?}");
+            failures += 1;
+        }
+    }
+    if let (Some((_, uptr_b)), Some((_, uptr_d))) = (ui_hooks_before, ui_hooks_during) {
+        if uptr_b.is_some() && uptr_b == uptr_d {
+            eprintln!("[Check 7b] UI research cave pointer did not change: before={uptr_b:?}, during={uptr_d:?}");
             failures += 1;
         }
     }
 
-    // 7. Verify Disable All / Safe Unhook restores ALL values cleanly
+    // 8. Verify Disable All / Safe Unhook restores ALL values cleanly on BOTH SIM & UI
     let _ = tx.send(TrainerCommand::DisableAllAndRestore);
     let s_restored = wait_for_snapshot(&snapshot, Duration::from_secs(2), |s| {
         !s.enabled.values().any(|&v| v)
@@ -462,26 +722,44 @@ fn run_verify_live() -> i32 {
             && (t0.free_strikes_active.is_none() || s.telemetry.free_strikes_active == Some(false))
     })
     .unwrap();
-    let fog_after = inspect_fog_shroud_floor().ok();
-    let hooks_after = inspect_bytecode_hooks(trench_word_idx).ok();
-    let hps_after = inspect_soldier_hps_by_team(t0.player_team).ok();
+
+    if let Some(ps0) = orig_ps {
+        let _ = tx.send(TrainerCommand::SetPlayerSupplies(ps0));
+    }
+    if let Some(pm0) = orig_pm {
+        let _ = tx.send(TrainerCommand::SetPlayerManpower(pm0));
+    }
+    let _ = restore_enemy_supply_manpower_direct(sim_pid, t0.player_team, orig_es, orig_em);
+    thread::sleep(Duration::from_millis(120));
+
+    let ui_speed_after = ui_pid.and_then(|up| inspect_engine_time_scale(up).ok());
+    let ui_army_after = ui_pid.and_then(|up| inspect_army_cap_shell_off(up).ok().flatten());
+    let ui_free_after = ui_pid.and_then(|up| inspect_command_free_strikes(up).ok().flatten());
+    let fog_after = inspect_fog_shroud_floor(fog_pid).ok();
+    let hooks_after = inspect_bytecode_hooks(sim_pid, trench_word_idx).ok();
+    let ui_hooks_after = ui_pid.and_then(|up| inspect_bytecode_hooks(up, None).ok());
+    let hps_after = inspect_soldier_hps_by_team(sim_pid, t0.player_team).ok();
     let p_still_god = hps_after
         .as_ref()
         .map(|(p, _)| p.iter().filter(|&&h| h > 200.0).count())
         .unwrap_or(999);
 
     println!(
-        "[Check 7] After Safe Unhook -> speed={:?} (orig {}), cap={:?} (orig {:?}), army_cap_off={:?} (orig {:?}), free_strikes={:?}, fog={:?}, hooks={:?} (orig {:?}), player_hp_gt_200={}, restored_cleanly={}",
+        "[Check 8] After Safe Unhook -> sim_speed={:?}, ui_speed={:?} (orig {}), cap={:?} (orig {:?}), sim_army_off={:?}, ui_army_off={:?}, sim_free={:?}, ui_free={:?}, fog={:?}, sim_hooks={:?} (orig {:?}), ui_hooks={:?} (orig {:?}), player_hp_gt_200={}, restored_cleanly={}",
         s_restored.telemetry.current_time_scale,
+        ui_speed_after,
         orig_speed,
         s_restored.telemetry.men_cap_limit,
         orig_cap,
         s_restored.telemetry.army_cap_disabled,
-        orig_army_off,
+        ui_army_after,
         s_restored.telemetry.free_strikes_active,
+        ui_free_after,
         fog_after,
         hooks_after,
         hooks_before,
+        ui_hooks_after,
+        ui_hooks_before,
         p_still_god,
         s_restored.restored_cleanly
     );
@@ -491,11 +769,15 @@ fn run_verify_live() -> i32 {
         .current_time_scale
         .map(|v| (v - orig_speed).abs() >= 0.05)
         .unwrap_or(true)
+        || ui_speed_after.is_some_and(|v| (v - orig_speed).abs() >= 0.05)
         || s_restored.telemetry.men_cap_limit != orig_cap
         || s_restored.telemetry.army_cap_disabled != orig_army_off
+        || ui_army_after.is_some_and(|v| Some(v) != orig_army_off)
         || (t0.free_strikes_active.is_some()
             && s_restored.telemetry.free_strikes_active != Some(false))
+        || (ui_pid.is_some() && t0.free_strikes_active.is_some() && ui_free_after != Some(false))
         || hooks_after != hooks_before
+        || ui_hooks_after != ui_hooks_before
         || p_still_god > 0
         || !s_restored.restored_cleanly
     {

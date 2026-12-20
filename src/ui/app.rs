@@ -196,10 +196,17 @@ impl TrainerApp {
 
                 ui.horizontal_wrapped(|ui| {
                     if snap.attached {
-                        let pid_txt = snap
-                            .pid
-                            .map(|p| format!("ATTACHED (PID {p})"))
-                            .unwrap_or_else(|| "ATTACHED".to_string());
+                        let pid_txt = if snap.is_solo_split {
+                            match (snap.pid, snap.ui_pid) {
+                                (Some(sp), Some(up)) => format!("ATTACHED (SIM {sp} | UI {up})"),
+                                (Some(sp), None) => format!("ATTACHED (PID {sp})"),
+                                _ => "ATTACHED".to_string(),
+                            }
+                        } else {
+                            snap.pid
+                                .map(|p| format!("ATTACHED (PID {p})"))
+                                .unwrap_or_else(|| "ATTACHED".to_string())
+                        };
                         badge(ui, &pid_txt, ACCENT_GREEN, ACCENT_GREEN_DIM);
                     } else {
                         badge(ui, "WAITING FOR DEFILADE.EXE", ACCENT_AMBER, ACCENT_AMBER_DIM);
@@ -212,6 +219,8 @@ impl TrainerApp {
                             ACCENT_RED,
                             Color32::from_rgb(66, 22, 24),
                         );
+                    } else if snap.telemetry.solo_split_loading {
+                        badge(ui, "LOADING BATTLE...", ACCENT_AMBER, ACCENT_AMBER_DIM);
                     } else if snap.telemetry.in_match {
                         let mode = if snap.telemetry.mode_label.is_empty() {
                             "IN MATCH"
@@ -751,6 +760,16 @@ impl TrainerApp {
                             .size(12.0)
                             .color(TEXT_MUTED),
                     );
+                    if snap.is_solo_split {
+                        if let Some(up) = snap.ui_pid {
+                            ui.label(
+                                RichText::new(format!("UI PID: {up} (SoloSplit)"))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(ACCENT_CYAN),
+                            );
+                        }
+                    }
                 });
 
                 ui.add_space(4.0);
