@@ -255,6 +255,7 @@ impl EngineState {
         }
 
         let mut attached_target: Option<AttachedTarget> = None;
+        let mut fallback_target: Option<AttachedTarget> = None;
         let mut last_statuses: Option<Vec<AobAnchorStatus>> = None;
         let mut last_err: Option<String> = None;
         let mut last_pid: Option<u32> = None;
@@ -263,6 +264,17 @@ impl EngineState {
             last_pid = Some(p.pid);
             match AttachedTarget::attach_pid(p.pid) {
                 Ok(t) => {
+                    let is_split_ahead_sleeping = procs.len() > 1
+                        && t.rt
+                            .read_static_var(&t.proc, "res://scripts/core/split_ahead.gd", "waits")
+                            .and_then(|(_, v)| v.as_bool())
+                            == Some(true);
+                    if is_split_ahead_sleeping {
+                        if fallback_target.is_none() {
+                            fallback_target = Some(t);
+                        }
+                        continue;
+                    }
                     attached_target = Some(t);
                     break;
                 }
@@ -273,6 +285,9 @@ impl EngineState {
                     last_err = Some(err);
                 }
             }
+        }
+        if attached_target.is_none() {
+            attached_target = fallback_target;
         }
 
         let Some(target) = attached_target else {

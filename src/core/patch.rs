@@ -162,8 +162,18 @@ pub struct FunctionCaveHook {
     pub orig_code_ptr: u64,
     pub orig_default_arg_ptr: u64,
     pub orig_constants_ptr: u64,
+    pub orig_aot_fn_ptr: u64,
     pub cave_base: u64,
     pub player_team: i64,
+}
+
+/// Saved original state for the `trench.gd::_tick_works` bytecode patch + AOT fallback.
+#[derive(Debug, Clone)]
+pub struct TrenchPatchHook {
+    pub fn_ptr: u64,
+    pub word_addr: u64,
+    pub orig_target_ip: i32,
+    pub orig_aot_fn_ptr: u64,
 }
 
 /// Saved original state for Godot properties, static variables, and `Engine` fields.
@@ -201,8 +211,8 @@ pub struct RestoreTracker {
     pub front_morale_player: HashMap<u64, (i64, f64)>,
     /// Original `(player_side, will)` on `campaign_will.gd` instances keyed by `owner_id`.
     pub campaign_will_player: HashMap<u64, (i64, f64)>,
-    /// Original `(word_addr, orig_target_ip)` in `trench.gd::_tick_works` bytecode (`if hands <= 0` check).
-    pub trench_tick_works_patch: Option<(u64, i32)>,
+    /// Original bytecode patch + AOT fallback state in `trench.gd::_tick_works` (`if hands <= 0` check).
+    pub trench_tick_works_patch: Option<TrenchPatchHook>,
     /// Active pointer-swapped cave for `supply_net.gd::researched`.
     pub research_cave_hook: Option<FunctionCaveHook>,
 }

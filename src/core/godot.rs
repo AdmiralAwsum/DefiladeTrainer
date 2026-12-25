@@ -44,6 +44,7 @@ pub const OFF_GDFN_STACK_SIZE: u64 = 0xFC;
 pub const OFF_GDFN_CODE_PTR: u64 = 0x348;
 pub const OFF_GDFN_DEFAULT_ARG_PTR: u64 = 0x350;
 pub const OFF_GDFN_CONSTANTS_PTR: u64 = 0x358;
+pub const OFF_GDFN_AOT_FN_PTR: u64 = 0x3D0;
 
 /// Godot `GDScriptLanguage` offsets.
 const OFF_LANG_SCRIPT_LIST: u64 = 0x190;
@@ -280,6 +281,7 @@ pub struct GdScriptFunctionInfo {
     pub default_args: Vec<i32>,
     pub constants_ptr: u64,
     pub constants_raw: Vec<u8>,
+    pub aot_fn_ptr: u64,
 }
 
 /// Live `GDScriptInstance` snapshot with preloaded `members` buffer for fast batched reads.
@@ -936,6 +938,7 @@ pub fn read_function_info(
     let code_ptr = proc.read_val::<u64>(fn_ptr + OFF_GDFN_CODE_PTR)?;
     let default_arg_ptr = proc.read_val::<u64>(fn_ptr + OFF_GDFN_DEFAULT_ARG_PTR)?;
     let constants_ptr = proc.read_val::<u64>(fn_ptr + OFF_GDFN_CONSTANTS_PTR)?;
+    let aot_fn_ptr = proc.read_val::<u64>(fn_ptr + OFF_GDFN_AOT_FN_PTR).unwrap_or(0);
 
     if !is_valid_user_ptr(code_ptr) {
         return Err(format!("Invalid GDScriptFunction _code_ptr: 0x{code_ptr:X}"));
@@ -992,6 +995,7 @@ pub fn read_function_info(
         default_args,
         constants_ptr,
         constants_raw,
+        aot_fn_ptr,
     })
 }
 

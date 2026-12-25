@@ -4,11 +4,11 @@ use crate::core::aob::ResolvedAnchors;
 use crate::core::godot::{
     read_array_len, read_array_variants, read_dict_entries, read_function_info,
     read_variant_string, write_array_bool, write_array_f64, write_array_i64, write_dict_entry_f64,
-    GdScriptFunctionInfo, GodotRuntime, InstanceView, ScriptMeta, OFF_GDFN_CODE_PTR,
-    OFF_GDFN_CONSTANTS_PTR, OFF_GDFN_DEFAULT_ARG_PTR, VARIANT_SIZE, VT_BOOL, VT_DICTIONARY,
-    VT_FLOAT, VT_INT,
+    GdScriptFunctionInfo, GodotRuntime, InstanceView, ScriptMeta, OFF_GDFN_AOT_FN_PTR,
+    OFF_GDFN_CODE_PTR, OFF_GDFN_CONSTANTS_PTR, OFF_GDFN_DEFAULT_ARG_PTR, VARIANT_SIZE, VT_BOOL,
+    VT_DICTIONARY, VT_FLOAT, VT_INT,
 };
-use crate::core::patch::{FunctionCaveHook, PatchManager, RestoreTracker};
+use crate::core::patch::{FunctionCaveHook, PatchManager, RestoreTracker, TrenchPatchHook};
 use crate::core::win32::{is_valid_user_ptr, ProcessHandle};
 use crate::shared::{CheatId, FeatureAvailability, MatchTelemetry, OneShotAction};
 
@@ -21,6 +21,7 @@ const PATH_CONQUEST: &str = "res://scripts/modes/conquest.gd";
 const PATH_SUPPLY_NET: &str = "res://scripts/logistics/supply_net.gd";
 const PATH_RTS_SETTINGS: &str = "res://scripts/core/rts_settings.gd";
 const PATH_FACILITY: &str = "res://scripts/logistics/facility.gd";
+const PATH_TUNNEL_QUARTERS: &str = "res://scripts/logistics/tunnel_quarters.gd";
 const PATH_FOB: &str = "res://scripts/logistics/fob.gd";
 const PATH_SOLDIER: &str = "res://scripts/units/soldier.gd";
 const PATH_VEHICLE: &str = "res://scripts/vehicles/vehicle.gd";
@@ -791,6 +792,17 @@ impl FeatureState {
                     }
                 }
 
+                for (sptr, mut view) in rt.instances_of(proc, anchors, PATH_TUNNEL_QUARTERS) {
+                    let Some(meta) = rt.script_meta(sptr).cloned() else {
+                        continue;
+                    };
+                    if view.get_i64(&meta, "team") == Some(player_team) {
+                        let cur_hp = view.get_f64(&meta, "hp").unwrap_or(700.0);
+                        let _ = view.set_f64(proc, &meta, "hp", cur_hp.max(700.0));
+                        repaired_structures += 1;
+                    }
+                }
+
                 if in_campaign {
                     for (sptr, mut view) in rt.instances_of(proc, anchors, PATH_CAMPAIGN_UNIT) {
                         let Some(meta) = rt.script_meta(sptr).cloned() else {
@@ -1274,6 +1286,31 @@ impl FeatureState {
             }
         }
 
+        for (sptr, mut view) in rt.instances_of(proc, anchors, PATH_TUNNEL_QUARTERS) {
+            let Some(meta) = rt.script_meta(sptr) else {
+                continue;
+            };
+            if view.get_i64(meta, "team") != Some(player_team) {
+                continue;
+            }
+            telemetry.player_facilities += 1;
+
+            if instant_dep
+                && view.get_bool(meta, "built") == Some(true)
+                && view.get_f64(meta, "hp").unwrap_or(0.0) > 0.0
+            {
+                let has_queue = view
+                    .get_array_priv(meta, "queue")
+                    .and_then(|arr| read_array_variants(proc, arr).ok())
+                    .map(|(_, _, v)| !v.is_empty())
+                    .unwrap_or(false);
+                let auto = view.get_bool(meta, "auto").unwrap_or(false);
+                if has_queue && !auto {
+                    let _ = view.set_f64(proc, meta, "_cycle_t", 999.0);
+                }
+            }
+        }
+
         for (sptr, mut view) in rt.instances_of(proc, anchors, PATH_FOB) {
             let Some(meta) = rt.script_meta(sptr) else {
                 continue;
@@ -1706,8 +1743,21 @@ impl FeatureState {
                         let patch_addr = info.code_ptr + (target_word_idx as u64) * 4;
                         if let Ok(orig_target) = proc.read_val::<i32>(patch_addr) {
                             if proc.write_val(patch_addr, &fallthrough_ip).is_ok() {
-                                self.restore.trench_tick_works_patch =
-                                    Some((patch_addr, orig_target));
+                                let aot_ok = if is_valid_user_ptr(info.aot_fn_ptr) {
+                                    proc.write_val(fn_ptr + OFF_GDFN_AOT_FN_PTR, &0u64).is_ok()
+                                } else {
+                                    true
+                                };
+                                if aot_ok {
+                                    self.restore.trench_tick_works_patch = Some(TrenchPatchHook {
+                                        fn_ptr,
+                                        word_addr: patch_addr,
+                                        orig_target_ip: orig_target,
+                                        orig_aot_fn_ptr: info.aot_fn_ptr,
+                                    });
+                                } else {
+                                    let _ = proc.write_val(patch_addr, &orig_target);
+                                }
                             }
                         }
                     }
@@ -1834,6 +1884,13 @@ impl FeatureState {
 
     fn teardown_research_hook(&mut self, proc: &ProcessHandle) {
         if let Some(hook) = self.restore.research_cave_hook.take() {
+            // Restore AOT native dispatch FIRST (if present) so execution switches back atomically.
+            if is_valid_user_ptr(hook.orig_aot_fn_ptr) {
+                let _ = proc.write_val(
+                    hook.fn_ptr + OFF_GDFN_AOT_FN_PTR,
+                    &hook.orig_aot_fn_ptr,
+                );
+            }
             // Restore _default_arg_ptr FIRST so concurrent OP_62 entries route to original code.
             let _ = proc.write_val(
                 hook.fn_ptr + OFF_GDFN_DEFAULT_ARG_PTR,
@@ -2444,10 +2501,14 @@ impl FeatureState {
                 }
             }
             CheatId::InstantConstruction => {
-                if let Some((patch_addr, orig_target)) =
-                    self.restore.trench_tick_works_patch.take()
-                {
-                    proc.write_val(patch_addr, &orig_target)?;
+                if let Some(hook) = self.restore.trench_tick_works_patch.take() {
+                    if is_valid_user_ptr(hook.orig_aot_fn_ptr) {
+                        let _ = proc.write_val(
+                            hook.fn_ptr + OFF_GDFN_AOT_FN_PTR,
+                            &hook.orig_aot_fn_ptr,
+                        );
+                    }
+                    proc.write_val(hook.word_addr, &hook.orig_target_ip)?;
                 }
             }
             CheatId::UnlockAllResearch => {
@@ -3461,7 +3522,17 @@ fn install_researched_cave_hook(
         .write_val(info.fn_ptr + OFF_GDFN_CONSTANTS_PTR, &new_const_ptr)
         .and_then(|_| proc.write_val(info.fn_ptr + OFF_GDFN_CODE_PTR, &new_code_ptr))
         .and_then(|_| proc.write_val(info.fn_ptr + OFF_GDFN_DEFAULT_ARG_PTR, &new_def_arg_ptr))
+        .and_then(|_| {
+            if is_valid_user_ptr(info.aot_fn_ptr) {
+                proc.write_val(info.fn_ptr + OFF_GDFN_AOT_FN_PTR, &0u64)
+            } else {
+                Ok(())
+            }
+        })
     {
+        if is_valid_user_ptr(info.aot_fn_ptr) {
+            let _ = proc.write_val(info.fn_ptr + OFF_GDFN_AOT_FN_PTR, &info.aot_fn_ptr);
+        }
         let _ = proc.write_val(
             info.fn_ptr + OFF_GDFN_DEFAULT_ARG_PTR,
             &info.default_arg_ptr,
@@ -3477,6 +3548,7 @@ fn install_researched_cave_hook(
         orig_code_ptr: info.code_ptr,
         orig_default_arg_ptr: info.default_arg_ptr,
         orig_constants_ptr: info.constants_ptr,
+        orig_aot_fn_ptr: info.aot_fn_ptr,
         cave_base,
         player_team,
     })
@@ -3526,6 +3598,7 @@ mod tests {
             default_args: vec![1, 3],
             constants_ptr: 0x40000000,
             constants_raw: vec![0u8; VARIANT_SIZE * 2],
+            aot_fn_ptr: 0,
         };
         let layout = build_researched_cave_layout(&info, 0).expect("layout");
         // Verify CowData headers before consts (count=4), code (len=5 + 2*7=19), def_args (len=2)
